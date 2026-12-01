@@ -29,6 +29,66 @@
           {{ ansible_facts["distribution"] }} / {{ ansible_facts["os_family"] }},
           not Debian-family Linux.
 
+    - name: Inspect the systemd daily APT download service
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - show
+          - apt-daily.service
+          - --property=LoadState,Type,FragmentPath,DropInPaths,ExecStart,TimeoutStartUSec
+      register: apt_daily_unit
+      changed_when: false
+      failed_when: apt_daily_unit.rc != 0 and 'LoadState=not-found' not in apt_daily_unit.stdout_lines
+      when:
+        - not ansible_check_mode
+        - ansible_facts['service_mgr'] == 'systemd'
+
+    - name: Bound the stock daily APT download job before waiting for its locks
+      when:
+        - apt_daily_unit is not skipped
+        - "'LoadState=loaded' in apt_daily_unit.stdout_lines"
+        - "'Type=oneshot' in apt_daily_unit.stdout_lines"
+        - >-
+          ('TimeoutStartUSec=infinity' in apt_daily_unit.stdout_lines and
+           'DropInPaths=' in apt_daily_unit.stdout_lines) or
+          ('DropInPaths=/etc/systemd/system/apt-daily.service.d/50-linux-update-timeout.conf' in apt_daily_unit.stdout_lines and
+           'TimeoutStartUSec=2h' not in apt_daily_unit.stdout_lines)
+        - >-
+          'FragmentPath=/usr/lib/systemd/system/apt-daily.service' in apt_daily_unit.stdout_lines
+          or 'FragmentPath=/lib/systemd/system/apt-daily.service' in apt_daily_unit.stdout_lines
+        - "'argv[]=/usr/lib/apt/apt.systemd.daily update ;' in apt_daily_unit.stdout"
+      block:
+        - name: Create the daily download service override directory
+          ansible.builtin.file:
+            path: /etc/systemd/system/apt-daily.service.d
+            state: directory
+            mode: "0755"
+
+        - name: Give the daily download service two hours to finish
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/apt-daily.service.d/50-linux-update-timeout.conf
+            content: |
+              [Service]
+              TimeoutStartSec=2h
+            mode: "0644"
+            force: "{{ 'DropInPaths=' not in apt_daily_unit.stdout_lines }}"
+
+        # Reload even if a previous run wrote the file and stopped before reload.
+        - name: Load the daily download timeout into systemd
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+
+    - name: Wait for active apt and dpkg locks before starting updates
+      ansible.builtin.script:
+        cmd: >-
+          {{ playbook_dir }}/../scripts/wait_for_apt_locks.py
+          --timeout {{ apt_lock_timeout | int }}
+          /var/lib/apt/lists/lock {{ (apt_archive_path ~ '/lock') | quote }}
+          /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock
+        executable: /usr/bin/python3
+      changed_when: false
+      when: not ansible_check_mode
+
     - name: Create pre-update snapshot name
       ansible.builtin.set_fact:
         update_snapshot_name: >-

@@ -27,6 +27,9 @@ def stub(events_path: str, scenario: str, stage: str, host: str) -> int:
     events = path.read_text().splitlines() if path.exists() else []
     with path.open("a") as output:
         output.write(f"{host}:{stage}\n")
+    if stage == "lock_check" and scenario == "package_manager_busy":
+        print("/var/lib/apt/lists/lock held by PID 1658915 (apt-get)", file=sys.stderr)
+        return 1
     if stage == "snapshot" and scenario == "snapshot_error":
         return 1
     if stage == "clean":
@@ -115,6 +118,8 @@ def run_case(production: dict, defaults: dict, scenario: str) -> None:
         for task in production["pre_tasks"]:
             if task["name"] == "Require one worker for sequential host updates":
                 pre_tasks.append(copy.deepcopy(task))
+            elif task["name"] == "Wait for active apt and dpkg locks before starting updates":
+                pre_tasks.append(recording_task(task, "lock_check", events_path))
             elif task["name"] == "Create Proxmox pre-update snapshot":
                 pre_tasks.append(recording_task(task, "snapshot", events_path))
         # Simulate a lost connection without connecting to any real machine.
@@ -164,6 +169,7 @@ def run_case(production: dict, defaults: dict, scenario: str) -> None:
         output = result.stdout + result.stderr
         events = events_path.read_text().splitlines() if events_path.exists() else []
         expected = {
+            "package_manager_busy": [],
             "lock_once": ["clean", "clean", "hold", "upgrade", "health", "unhold"],
             "lock_exhausted": ["clean"] * 3 + ["unhold"],
             "clean_error": ["clean", "unhold"],
@@ -179,12 +185,14 @@ def run_case(production: dict, defaults: dict, scenario: str) -> None:
             "unreachable": [],
             "unsafe_forks": [],
         }[scenario]
-        if scenario not in {"static_error", "check_error", "unreachable", "unsafe_forks"}:
+        if scenario not in {"static_error", "check_error", "unreachable", "unsafe_forks", "package_manager_busy"}:
             expected.insert(0, "snapshot")
+        if scenario not in {"check_error", "unreachable", "unsafe_forks"}:
+            expected.insert(0, "lock_check")
         expected = [f"first-host:{stage}" for stage in expected]
         if scenario not in {"check_error", "unsafe_forks"}:
             expected += [f"healthy-host:{stage}" for stage in (
-                "snapshot", "clean", "hold", "upgrade", "health", "unhold",
+                "lock_check", "snapshot", "clean", "hold", "upgrade", "health", "unhold",
             )]
         # Exact order proves the second host starts only after the first finishes.
         assert events == expected, f"{scenario}: {events} != {expected}\n{output}"
@@ -209,11 +217,77 @@ def run_case(production: dict, defaults: dict, scenario: str) -> None:
         print(f"passed: {scenario}", flush=True)
 
 
+def check_daily_download_timeout(production: dict) -> None:
+    """Run the real override tasks against fixture unit properties and temporary paths."""
+    inspect = next(t for t in production["pre_tasks"] if t.get("register") == "apt_daily_unit")
+    configure = next(t for t in production["pre_tasks"] if "block" in t)
+    stock = """LoadState=loaded
+Type=oneshot
+TimeoutStartUSec=infinity
+FragmentPath=/usr/lib/systemd/system/apt-daily.service
+DropInPaths=
+ExecStart={ path=/usr/lib/apt/apt.systemd.daily ; argv[]=/usr/lib/apt/apt.systemd.daily update ; }
+"""
+    managed = stock.replace("DropInPaths=", "DropInPaths=" + configure["block"][1]["ansible.builtin.copy"]["dest"])
+    managed = managed.replace("infinity", "6h")
+    cases = {
+        "stock": stock,
+        "managed_6h": managed,
+        "managed_2h": managed.replace("6h", "2h"),
+        "managed_and_custom": managed.replace(".conf\n", ".conf /etc/systemd/custom.conf\n"),
+        "finite_timeout": stock.replace("infinity", "1h"),
+        "customized": stock.replace("DropInPaths=", "DropInPaths=/etc/systemd/custom.conf"),
+        "missing": "LoadState=not-found",
+        "install": stock.replace("daily update ;", "daily install ;"),
+        "non_systemd": stock,
+    }
+    with tempfile.TemporaryDirectory() as directory:
+        temp = Path(directory)
+        plays = []
+        for case, properties in cases.items():
+            fixture = temp / (case + ".txt")
+            fixture.write_text(properties)
+            probe = copy.deepcopy(inspect)
+            probe["ansible.builtin.command"]["argv"] = ["cat", str(fixture)]
+            config = copy.deepcopy(configure)
+            mkdir, write, reload = config["block"]
+            mkdir["ansible.builtin.file"]["path"] = str(temp / case)
+            filename = Path(write["ansible.builtin.copy"]["dest"]).name
+            if case.startswith("managed"):
+                (temp / case).mkdir()
+                before = "2h" if case == "managed_2h" else "6h"
+                (temp / case / filename).write_text(f"[Service]\nTimeoutStartSec={before}\n")
+            write["ansible.builtin.copy"]["dest"] = str(temp / case / filename)
+            assert reload.pop("ansible.builtin.systemd_service") == {"daemon_reload": True}
+            reload["ansible.builtin.command"] = {"argv": ["touch", str(temp / case / "reloaded")]}
+            plays.append({
+                "hosts": "localhost", "connection": "local", "gather_facts": False, "become": False,
+                "vars": {"ansible_facts": {"service_mgr": "sysvinit" if case == "non_systemd" else "systemd"},
+                         "ansible_remote_tmp": str(temp / "remote-tmp"),
+                         "ansible_python_interpreter": sys.executable},
+                "tasks": [probe, config],
+            })
+        playbook = temp / "check.yml"
+        playbook.write_text(yaml.safe_dump(plays, sort_keys=False))
+        result = subprocess.run([sys.executable, "-m", "ansible.cli.playbook", "-i", "localhost,",
+                                 str(playbook)], cwd=ROOT, text=True, capture_output=True, timeout=90)
+        assert result.returncode == 0, result.stdout + result.stderr
+        for case in ("stock", "managed_6h", "managed_2h", "managed_and_custom"):
+            expected = "6h" if case == "managed_and_custom" else "2h"
+            assert (temp / case / filename).read_text() == f"[Service]\nTimeoutStartSec={expected}\n", case
+        for case in cases:
+            assert (temp / case / "reloaded").exists() == (case in {"stock", "managed_6h"}), case
+            if case != "stock" and not case.startswith("managed"):
+                assert not (temp / case).exists(), case
+    print("passed: daily APT download timeout", flush=True)
+
+
 def main() -> None:
     production = yaml.safe_load((ROOT / "playbooks/update_ubuntu.yml").read_text())[0]
     defaults = yaml.safe_load((ROOT / "group_vars/all.yml").read_text())
+    check_daily_download_timeout(production)
     for scenario in (
-        "lock_once", "lock_exhausted", "clean_error", "disk_error", "hold_error",
+        "package_manager_busy", "lock_once", "lock_exhausted", "clean_error", "disk_error", "hold_error",
         "upgrade_error", "health_error", "static_error", "rollback_error", "check_error",
         "snapshot_error", "unreachable", "unhold_error", "unsafe_forks",
     ):
