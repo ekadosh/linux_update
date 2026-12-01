@@ -58,6 +58,7 @@ known-hosts-check:
 	tests/known_hosts_checks.py
 
 update-safety-check:
+	python3 tests/apt_lock_checks.py
 	.venv/bin/python tests/update_safety_checks.py
 
 test: shell-check email-check known-hosts-check syntax-check update-safety-check

@@ -275,7 +275,22 @@ make update
 
 Apt tasks run noninteractively and have a one-hour timeout by default. Change
 `apt_task_timeout` in `group_vars/all.yml` if a slow host needs more or less
-time. Apt lock waits use `apt_lock_timeout`, which defaults to ten minutes. The
+time. On systemd hosts, the playbook gives the stock `apt-daily.service`
+download job two hours to finish if its startup timeout is unlimited and it has
+no local overrides. Ansible writes `TimeoutStartSec=2h` on each eligible host
+and updates its own earlier six-hour setting. Each host's systemd enforces the
+limit even between playbook runs. This service runs as a oneshot, so the limit covers
+the download itself. If it times out, systemd stops the job and its workers
+and the APT timer can start a fresh job on its next schedule. The limit also
+applies to slow downloads that are still making progress. Package installation
+runs in a separate unit, `apt-daily-upgrade.service`.
+
+Before taking a snapshot or cleaning the cache, each live update checks
+the kernel for active locks on APT's package lists and archives and on dpkg's
+frontend and database. The updater waits up to `apt_lock_timeout` (600 seconds
+by default) and proceeds automatically when the locks clear. If the wait
+expires, the run log identifies the held lock and its owner, and the playbook
+moves on to the next host. The lock holder and its files are left intact. The
 playbook runs `apt-get update` as a separate task so repository failures show
 the underlying apt stdout/stderr in the run log.
 
