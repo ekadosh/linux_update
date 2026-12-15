@@ -401,6 +401,11 @@ Snapshots do not include RAM (`vmstate: false`). The playbook keeps the newest
 three snapshots created by this automation and prunes only snapshots whose names
 start with `ansible-pre-update-`.
 
+Set `PROXMOX_SNAPSHOT_CREATE_TIMEOUT=900` in the runner's `.env` to allow
+15 minutes for each pre-update snapshot. Use a positive whole number of
+seconds. An empty or unset value keeps the Proxmox module's default.
+This setting does not change the deletion, rollback, or API request timeouts.
+
 Set `PROXMOX_PRUNE_TIMEOUT=1800` in the runner's `.env` to wait up to 30 minutes
 per snapshot deletion. The script defaults to 120 seconds if unset. On timeout,
 the updater stops before upgrading that host and reports the Proxmox task ID

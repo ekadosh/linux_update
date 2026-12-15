@@ -268,6 +268,39 @@ def run_case(passes: list[dict], defaults: dict, scenario: str) -> None:
         print(f"passed: {scenario}", flush=True)
 
 
+def check_snapshot_create_timeout(production: dict, defaults: dict) -> None:
+    """Render the production timeout without calling the Proxmox API."""
+    validate = next(t for t in production["pre_tasks"] if t["name"] == "Validate Proxmox snapshot creation timeout")
+    create = next(t for t in production["pre_tasks"] if "community.proxmox.proxmox_snap" in t)
+    timeout = create["community.proxmox.proxmox_snap"]["timeout"]
+    with tempfile.TemporaryDirectory() as directory:
+        playbook = Path(directory) / "check.yml"
+        play = {
+            "hosts": "localhost", "gather_facts": False, "connection": "local", "become": False,
+            "vars": {**defaults, "proxmox_vmid": "403"},
+            "tasks": [
+                validate,
+                {"ansible.builtin.debug": {"msg": {"timeout": timeout}}, "register": "rendered"},
+                {"ansible.builtin.assert": {"that": "rendered.msg == expected"}},
+            ],
+        }
+        for value in (None, "", "900", "45", "0", "-1", "oops"):
+            env = {**os.environ, "PROXMOX_PRUNE_TIMEOUT": "1800"}
+            env.pop("PROXMOX_SNAPSHOT_CREATE_TIMEOUT", None)
+            if value is not None:
+                env["PROXMOX_SNAPSHOT_CREATE_TIMEOUT"] = value
+            valid = value in (None, "", "900", "45")
+            play["vars"]["expected"] = {"timeout": int(value)} if valid and value else {}
+            playbook.write_text(yaml.safe_dump([play], sort_keys=False))
+            result = subprocess.run([sys.executable, "-m", "ansible.cli.playbook", "-i", "localhost,",
+                                     str(playbook)], cwd=ROOT, env=env, text=True, capture_output=True, timeout=30)
+            output = result.stdout + result.stderr
+            assert result.returncode == (0 if valid else 2), output
+            if not valid:
+                assert "Set PROXMOX_SNAPSHOT_CREATE_TIMEOUT" in output, output
+    print("passed: Proxmox snapshot creation timeout", flush=True)
+
+
 def check_daily_download_timeout(production: dict) -> None:
     """Run the real override tasks against fixture unit properties and temporary paths."""
     inspect = next(t for t in production["pre_tasks"] if t.get("register") == "apt_daily_unit")
@@ -343,6 +376,7 @@ ExecStart={ path=/usr/lib/apt/apt.systemd.daily ; argv[]=/usr/lib/apt/apt.system
 def main() -> None:
     passes = yaml.safe_load((ROOT / "playbooks/update_ubuntu.yml").read_text())
     defaults = yaml.safe_load((ROOT / "group_vars/all.yml").read_text())
+    check_snapshot_create_timeout(passes[0], defaults)
     check_daily_download_timeout(passes[0])
     for scenario in (
         "recovered", "daily_timeout",

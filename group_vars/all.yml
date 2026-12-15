@@ -1,5 +1,6 @@
 ---
 proxmox_snapshot_retention: 3
+proxmox_snapshot_create_timeout: "{{ lookup('ansible.builtin.env', 'PROXMOX_SNAPSHOT_CREATE_TIMEOUT') | trim }}"
 apt_archive_path: /var/cache/apt/archives
 apt_cache_valid_time: 3600
 apt_lock_timeout: 600

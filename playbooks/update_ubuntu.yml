@@ -142,6 +142,13 @@
         update_snapshot_name: >-
           ansible-pre-update-{{ ansible_facts["date_time"]["year"] }}{{ ansible_facts["date_time"]["month"] }}{{ ansible_facts["date_time"]["day"] }}-{{ ansible_facts["date_time"]["hour"] }}{{ ansible_facts["date_time"]["minute"] }}{{ ansible_facts["date_time"]["second"] }}
 
+    - name: Validate Proxmox snapshot creation timeout
+      ansible.builtin.assert:
+        that: proxmox_snapshot_create_timeout == '' or proxmox_snapshot_create_timeout is match('^[1-9][0-9]*$')
+        fail_msg: "Set PROXMOX_SNAPSHOT_CREATE_TIMEOUT to a positive number of seconds or leave it unset."
+        quiet: true
+      when: proxmox_vmid is defined
+
     - name: Create Proxmox pre-update snapshot
       become: false
       delegate_to: localhost
@@ -155,6 +162,7 @@
         description: "Created by Ansible before apt updates on {{ inventory_hostname }}"
         retention: 0
         vmstate: false
+        timeout: "{{ (proxmox_snapshot_create_timeout | int) if proxmox_snapshot_create_timeout != '' else omit }}"
       when: proxmox_vmid is defined
 
     - name: Prune old automation-created Proxmox snapshots
