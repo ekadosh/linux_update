@@ -31,8 +31,9 @@ HOST_KEY_CHANGED_RE = re.compile(
 )
 HOST_KEY_SCAN_UNREACHABLE_RE = re.compile(r"^unreachable during key scan: (?P<host>\S+)")
 HOST_KEY_BANNER = "REMOTE HOST IDENTIFICATION HAS CHANGED"
-DPKG_ERROR_RE = re.compile(
-    r"^(dpkg: error|dpkg: dependency problems|dpkg: warning|E: |Errors were encountered|"
+FAILURE_OUTPUT_RE = re.compile(
+    r"^(APT recovery: |Package locks still held after |Snapshot prune error: |"
+    r"dpkg: error|dpkg: dependency problems|dpkg: warning|E: |Errors were encountered|"
     r"Sub-process |.*Permission denied|.*No such file or directory)"
 )
 RECAP_RE = re.compile(
@@ -82,7 +83,10 @@ def parse_ansible_log(log_text: str) -> Tuple[Dict[str, Dict[str, str]], Dict[st
             status = result_match.group("status")
             if status == "fatal":
                 status = "failed"
-            task_results[current_task][result_host(result_match.group("host"))] = status
+            host = result_host(result_match.group("host"))
+            # A skipped task on the retry pass must not erase its first result.
+            if status not in {"skipping", "skipped"} or host not in task_results[current_task]:
+                task_results[current_task][host] = status
 
     return task_results, recap
 
@@ -124,6 +128,16 @@ def build_summary(log_text: str, mode: str, skipped_hosts: List[str]) -> List[st
     reboot_results = task_results.get("Reboot after updates when Ubuntu requires it", {})
     suppressed_reboots = task_results.get("Report reboot suppressed by host configuration", {})
     rollback_results = task_results.get("Roll back Proxmox VM to pre-update snapshot", {})
+    deferred = task_results.get("Defer host until the final APT lock retry", {})
+    recovered = task_results.get("Report automatic APT download recovery", {})
+    unsuccessful = {host for host, status in task_results.get(
+        "Report unsuccessful APT download recovery", {}).items() if status == "ok"}
+    # A failed final lock check ends the host before its debug task can run.
+    for raw_line in log_text.splitlines():
+        match = FAILURE_RE.match(raw_line)
+        if match and "APT recovery: stop request" in match.group("payload"):
+            unsuccessful.add(result_host(match.group("host")))
+    timed_out = task_results.get("Report systemd daily APT download timeout", {})
 
     hosts = list(recap)
     for host in package_results:
@@ -145,6 +159,14 @@ def build_summary(log_text: str, mode: str, skipped_hosts: List[str]) -> List[st
         failed = counts.get("failed", 0) > 0
         unreachable = counts.get("unreachable", 0) > 0
         line = host_update_phrase(host, package_results.get(host), failed, unreachable, mode)
+        if deferred.get(host) == "ok":
+            line += " Retried at the end of the run after an APT lock timeout."
+        if recovered.get(host) == "ok":
+            line += " APT locks cleared after the updater requested a stop of the overdue daily download."
+        elif host in unsuccessful:
+            line += " Automatic APT recovery could not confirm a successful stop and lock release."
+        if timed_out.get(host) == "ok":
+            line += " Systemd timed out the last daily APT download. Package locks are clear."
 
         if reboot_results.get(host) == "changed":
             line += " It was rebooted because the OS required it."
@@ -172,12 +194,14 @@ def dedupe(items: List[str]) -> List[str]:
 def interesting_output_lines(payload: Dict[str, object]) -> List[str]:
     """Pick the lines an operator actually needs out of a failed module's output."""
     candidates: List[str] = []
-    for key in ("stdout_lines", "stderr_lines"):
-        value = payload.get(key)
+    for key in ("stdout", "stderr"):
+        value = payload.get(key + "_lines")
         if isinstance(value, list):
             candidates.extend(str(item) for item in value)
+        elif isinstance(payload.get(key), str):
+            candidates.extend(payload[key].splitlines())
 
-    picked = [line.strip() for line in candidates if DPKG_ERROR_RE.match(line.strip())]
+    picked = [line.strip() for line in candidates if FAILURE_OUTPUT_RE.match(line.strip())]
     return dedupe(picked)
 
 
@@ -209,11 +233,13 @@ def build_failure_details(log_text: str) -> List[str]:
         details.append(header)
 
         message = str(payload.get("msg", "")).strip()
+        output_lines = interesting_output_lines(payload)
+        if message == "non-zero return code" and output_lines:
+            message = ""
         for message_line in message.splitlines()[:4]:
             if message_line.strip():
                 details.append(f"  {message_line.strip()}")
 
-        output_lines = interesting_output_lines(payload)
         for output_line in output_lines[:MAX_FAILURE_DETAIL_LINES]:
             details.append(f"  {output_line}")
         if len(output_lines) > MAX_FAILURE_DETAIL_LINES:

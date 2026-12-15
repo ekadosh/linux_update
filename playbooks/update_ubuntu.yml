@@ -1,20 +1,33 @@
 ---
 - name: Snapshot and update Debian-family Linux hosts
   hosts: linux_update_targets
-  gather_facts: true
+  gather_facts: false
+  vars:
+    apt_lock_retry: false
   # One worker finishes each host before starting the next, even after failures.
   # serial: 1 instead aborts the play when its only host in a batch fails.
   strategy: ansible.builtin.host_pinned
   become: true
-  vars_files:
+  vars_files: &update_vars_files
     - ../group_vars/all.yml
-  environment:
+  environment: &update_environment
     APT_LISTCHANGES_FRONTEND: none
     DEBIAN_FRONTEND: noninteractive
     NEEDRESTART_MODE: a
     UCF_FORCE_CONFOLD: "1"
 
-  pre_tasks:
+  pre_tasks: &update_pre_tasks
+    # Registered results persist between plays in this run only. Gate the
+    # retry before gathering facts so completed hosts are never reconnected.
+    - name: End the retry pass for hosts that were not deferred
+      ansible.builtin.meta: end_host
+      when: apt_lock_retry and (apt_lock_check.rc | default(-1)) != 75
+      tags: always
+
+    - name: Gather fresh host facts
+      ansible.builtin.setup:
+      tags: always
+
     - name: Require one worker for sequential host updates
       ansible.builtin.assert:
         that: ansible_forks | int == 1
@@ -52,7 +65,7 @@
           ('TimeoutStartUSec=infinity' in apt_daily_unit.stdout_lines and
            'DropInPaths=' in apt_daily_unit.stdout_lines) or
           ('DropInPaths=/etc/systemd/system/apt-daily.service.d/50-linux-update-timeout.conf' in apt_daily_unit.stdout_lines and
-           'TimeoutStartUSec=2h' not in apt_daily_unit.stdout_lines)
+           ('TimeoutStartUSec=' ~ (apt_daily_timeout | default('2h'))) not in apt_daily_unit.stdout_lines)
         - >-
           'FragmentPath=/usr/lib/systemd/system/apt-daily.service' in apt_daily_unit.stdout_lines
           or 'FragmentPath=/lib/systemd/system/apt-daily.service' in apt_daily_unit.stdout_lines
@@ -64,12 +77,12 @@
             state: directory
             mode: "0755"
 
-        - name: Give the daily download service two hours to finish
+        - name: Set the daily download service time limit
           ansible.builtin.copy:
             dest: /etc/systemd/system/apt-daily.service.d/50-linux-update-timeout.conf
             content: |
               [Service]
-              TimeoutStartSec=2h
+              TimeoutStartSec={{ apt_daily_timeout | default('2h') }}
             mode: "0644"
             force: "{{ 'DropInPaths=' not in apt_daily_unit.stdout_lines }}"
 
@@ -83,11 +96,46 @@
         cmd: >-
           {{ playbook_dir }}/../scripts/wait_for_apt_locks.py
           --timeout {{ apt_lock_timeout | int }}
+          {{ '--recover-daily' if ansible_facts['service_mgr'] == 'systemd' else '' }}
           /var/lib/apt/lists/lock {{ (apt_archive_path ~ '/lock') | quote }}
           /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock
         executable: /usr/bin/python3
-      changed_when: false
+      register: apt_lock_check
+      changed_when: "'APT recovery: stop requested' in (apt_lock_check.stdout | default(''))"
+      # Only EX_TEMPFAIL from the lock helper can defer a host, and only once.
+      failed_when: >-
+        (apt_lock_check.rc | default(-1)) != 0 and
+        (apt_lock_retry or (apt_lock_check.rc | default(-1)) != 75)
       when: not ansible_check_mode
+
+    - name: Report automatic APT download recovery
+      ansible.builtin.debug:
+        msg: "{{ apt_lock_check.stdout | trim }}"
+      when:
+        - (apt_lock_check.rc | default(-1)) == 0
+        - "'APT recovery: stop requested' in (apt_lock_check.stdout | default(''))"
+
+    - name: Report unsuccessful APT download recovery
+      ansible.builtin.debug:
+        msg: "{{ apt_lock_check.stdout | trim }}"
+      when: >-
+        'APT recovery: stop request failed' in (apt_lock_check.stdout | default('')) or
+        ((apt_lock_check.rc | default(-1)) == 75 and
+         'APT recovery: stop requested' in (apt_lock_check.stdout | default('')))
+
+    - name: Report systemd daily APT download timeout
+      ansible.builtin.debug:
+        msg: "{{ apt_lock_check.stdout | trim }}"
+      when: "'APT recovery: systemd timed out' in (apt_lock_check.stdout | default(''))"
+
+    - name: Defer host until the final APT lock retry
+      ansible.builtin.debug:
+        msg: "{{ (apt_lock_check.stdout ~ ' ' ~ apt_lock_check.stderr) | trim }}"
+      when: not apt_lock_retry and (apt_lock_check.rc | default(-1)) == 75
+
+    - name: Move on before taking a snapshot or changing packages
+      ansible.builtin.meta: end_host
+      when: not apt_lock_retry and (apt_lock_check.rc | default(-1)) == 75
 
     - name: Create pre-update snapshot name
       ansible.builtin.set_fact:
@@ -122,13 +170,15 @@
           - "--keep"
           - "{{ proxmox_snapshot_retention | string }}"
       register: prune_snapshots
-      changed_when: (prune_snapshots.stdout | from_json).deleted | length > 0
+      changed_when: >-
+        prune_snapshots.rc == 0 and
+        (prune_snapshots.stdout | from_json).deleted | length > 0
       when:
         - proxmox_vmid is defined
         - proxmox_node is defined
         - not ansible_check_mode
 
-  tasks:
+  tasks: &update_tasks
     - name: Initialize package change tracking
       ansible.builtin.set_fact:
         update_package_changes_started: false
@@ -406,3 +456,16 @@
             - not ansible_check_mode
             - apt_min_age_days | int > 0
             - age_held_packages | default([]) | length > 0
+
+# Reuse the entire update path, including fresh facts, snapshot and rollback.
+- name: Retry hosts deferred by APT locks once after the fleet
+  hosts: linux_update_targets
+  gather_facts: false
+  vars:
+    apt_lock_retry: true
+  strategy: ansible.builtin.host_pinned
+  become: true
+  vars_files: *update_vars_files
+  environment: *update_environment
+  pre_tasks: *update_pre_tasks
+  tasks: *update_tasks

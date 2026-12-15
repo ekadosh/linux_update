@@ -27,9 +27,23 @@ def stub(events_path: str, scenario: str, stage: str, host: str) -> int:
     events = path.read_text().splitlines() if path.exists() else []
     with path.open("a") as output:
         output.write(f"{host}:{stage}\n")
-    if stage == "lock_check" and scenario == "package_manager_busy":
-        print("/var/lib/apt/lists/lock held by PID 1658915 (apt-get)", file=sys.stderr)
-        return 1
+    if stage == "lock_check":
+        if scenario == "recovered":
+            print("APT recovery: stop requested for apt-daily.service, lock held by PID 27 (apt-get)")
+        if scenario == "daily_timeout":
+            print("APT recovery: systemd timed out the last daily APT download. Locks are clear.")
+        if scenario == "lock_probe_error":
+            return 1
+        if scenario == "package_manager_busy" or (
+            scenario == "lock_clears" and f"{host}:{stage}" not in events
+        ):
+            print("Package locks still held after 600s: /var/lib/apt/lists/lock held by PID 27 (apt-get)")
+            return os.EX_TEMPFAIL
+    if stage == "prune":
+        if scenario == "prune_timeout":
+            print("Snapshot prune error: Timed out waiting for task UPID:test", file=sys.stderr)
+            return 1
+        print('{"deleted": []}')
     if stage == "snapshot" and scenario == "snapshot_error":
         return 1
     if stage == "clean":
@@ -65,7 +79,10 @@ def recording_task(task: dict, stage: str, events: Path) -> dict:
     return task
 
 
-def run_case(production: dict, defaults: dict, scenario: str) -> None:
+def run_case(passes: list[dict], defaults: dict, scenario: str) -> None:
+    production, retry = passes
+    for key in ("hosts", "pre_tasks", "tasks", "strategy", "gather_facts"):
+        assert production[key] == retry[key], key
     with tempfile.TemporaryDirectory(prefix="update-safety-") as directory:
         temp = Path(directory)
         events_path = temp / "events"
@@ -116,12 +133,17 @@ def run_case(production: dict, defaults: dict, scenario: str) -> None:
         tasks = [copy.deepcopy(t) for t in production["tasks"] if "block" not in t] + [update]
         pre_tasks = []
         for task in production["pre_tasks"]:
-            if task["name"] == "Require one worker for sequential host updates":
+            if "ansible.builtin.setup" in task:
+                pre_tasks.append({"name": "Simulate fact-gathering connection", "test_connection": {}})
+            elif ("ansible.builtin.meta" in task or "ansible.builtin.debug" in task
+                  or task["name"] == "Require one worker for sequential host updates"):
                 pre_tasks.append(copy.deepcopy(task))
             elif task["name"] == "Wait for active apt and dpkg locks before starting updates":
                 pre_tasks.append(recording_task(task, "lock_check", events_path))
             elif task["name"] == "Create Proxmox pre-update snapshot":
                 pre_tasks.append(recording_task(task, "snapshot", events_path))
+            elif task.get("register") == "prune_snapshots":
+                pre_tasks.append(recording_task(task, "prune", events_path))
         # Simulate a lost connection without connecting to any real machine.
         plugins = temp / "action_plugins"
         plugins.mkdir()
@@ -133,7 +155,6 @@ def run_case(production: dict, defaults: dict, scenario: str) -> None:
             "            return {'unreachable': True, 'msg': 'simulated lost SSH connection'}\n"
             "        return {'changed': False}\n"
         )
-        pre_tasks.insert(0, {"name": "Simulate fact-gathering connection", "test_connection": {}})
         inventory = temp / "inventory.yml"
         first_host = {"test_scenario": scenario}
         if scenario != "static_error":
@@ -152,7 +173,8 @@ def run_case(production: dict, defaults: dict, scenario: str) -> None:
         for key in ("strategy", "serial", "order", "any_errors_fatal", "max_fail_percentage"):
             if key in production:
                 play[key] = production[key]
-        playbook.write_text(yaml.safe_dump([play], sort_keys=False))
+        plays = [dict(play, vars={**variables, **p["vars"]}) for p in passes]
+        playbook.write_text(yaml.safe_dump(plays, sort_keys=False))
         env = {
             **os.environ,
             "ANSIBLE_NOCOLOR": "1",
@@ -169,7 +191,12 @@ def run_case(production: dict, defaults: dict, scenario: str) -> None:
         output = result.stdout + result.stderr
         events = events_path.read_text().splitlines() if events_path.exists() else []
         expected = {
+            "recovered": ["clean", "hold", "upgrade", "health", "unhold"],
+            "daily_timeout": ["clean", "hold", "upgrade", "health", "unhold"],
             "package_manager_busy": [],
+            "lock_clears": [],
+            "lock_probe_error": [],
+            "prune_timeout": [],
             "lock_once": ["clean", "clean", "hold", "upgrade", "health", "unhold"],
             "lock_exhausted": ["clean"] * 3 + ["unhold"],
             "clean_error": ["clean", "unhold"],
@@ -185,18 +212,25 @@ def run_case(production: dict, defaults: dict, scenario: str) -> None:
             "unreachable": [],
             "unsafe_forks": [],
         }[scenario]
-        if scenario not in {"static_error", "check_error", "unreachable", "unsafe_forks", "package_manager_busy"}:
+        if scenario not in {"static_error", "check_error", "unreachable", "unsafe_forks",
+                            "package_manager_busy", "lock_clears", "lock_probe_error"}:
+            if scenario != "snapshot_error":
+                expected.insert(0, "prune")
             expected.insert(0, "snapshot")
         if scenario not in {"check_error", "unreachable", "unsafe_forks"}:
             expected.insert(0, "lock_check")
         expected = [f"first-host:{stage}" for stage in expected]
+        success = ("lock_check", "snapshot", "prune", "clean", "hold", "upgrade", "health", "unhold")
         if scenario not in {"check_error", "unsafe_forks"}:
-            expected += [f"healthy-host:{stage}" for stage in (
-                "lock_check", "snapshot", "clean", "hold", "upgrade", "health", "unhold",
-            )]
+            expected += [f"healthy-host:{stage}" for stage in success]
+        if scenario == "lock_clears":
+            expected += [f"first-host:{stage}" for stage in success]
+        if scenario == "package_manager_busy":
+            expected.append("first-host:lock_check")
         # Exact order proves the second host starts only after the first finishes.
         assert events == expected, f"{scenario}: {events} != {expected}\n{output}"
-        expected_status = 0 if scenario == "lock_once" else 4 if scenario == "unreachable" else 2
+        success_cases = {"lock_once", "lock_clears", "recovered", "daily_timeout"}
+        expected_status = 0 if scenario in success_cases else 4 if scenario == "unreachable" else 2
         assert result.returncode == expected_status, output
         if scenario != "unsafe_forks":
             assert "Host completed: healthy-host" in output, output
@@ -207,8 +241,25 @@ def run_case(production: dict, defaults: dict, scenario: str) -> None:
             _, recap = email.parse_ansible_log(output)
             assert recap["healthy-host"]["failed"] == 0, output
             assert recap["healthy-host"]["unreachable"] == 0, output
-            if scenario != "lock_once":
+            if expected_status:
                 assert recap["first-host"]["failed"] + recap["first-host"]["unreachable"] > 0, output
+            summary = email.build_summary(output, "update", [])
+            for case, text in (("recovered", "APT locks cleared after"),
+                               ("daily_timeout", "Systemd timed out the last daily APT download")):
+                matches = [line for line in summary if text in line]
+                assert len(matches) == int(case == scenario), summary
+                if matches:
+                    assert matches[0].startswith("first-host "), summary
+            if scenario in {"lock_clears", "package_manager_busy"}:
+                retried = [line for line in summary if "Retried at the end" in line]
+                assert len(retried) == 1 and retried[0].startswith("first-host "), summary
+            if scenario == "lock_clears":
+                assert not email.build_failure_details(output), output
+            if scenario == "package_manager_busy":
+                assert "PID 27 (apt-get)" in "\n".join(email.build_failure_details(output)), output
+            if scenario == "prune_timeout":
+                assert "changed_when_result" not in output, output
+                assert "UPID:test" in "\n".join(email.build_failure_details(output)), output
         if scenario in {"lock_exhausted", "clean_error", "disk_error", "hold_error", "check_error"}:
             assert "No package upgrade or removal was attempted" in output, output
         if scenario == "rollback_error":
@@ -234,6 +285,8 @@ ExecStart={ path=/usr/lib/apt/apt.systemd.daily ; argv[]=/usr/lib/apt/apt.system
         "stock": stock,
         "managed_6h": managed,
         "managed_2h": managed.replace("6h", "2h"),
+        "managed_override": managed.replace("6h", "2h"),
+        "managed_override_current": managed.replace("6h", "30min"),
         "managed_and_custom": managed.replace(".conf\n", ".conf /etc/systemd/custom.conf\n"),
         "finite_timeout": stock.replace("infinity", "1h"),
         "customized": stock.replace("DropInPaths=", "DropInPaths=/etc/systemd/custom.conf"),
@@ -255,7 +308,7 @@ ExecStart={ path=/usr/lib/apt/apt.systemd.daily ; argv[]=/usr/lib/apt/apt.system
             filename = Path(write["ansible.builtin.copy"]["dest"]).name
             if case.startswith("managed"):
                 (temp / case).mkdir()
-                before = "2h" if case == "managed_2h" else "6h"
+                before = properties.split("TimeoutStartUSec=")[1].splitlines()[0]
                 (temp / case / filename).write_text(f"[Service]\nTimeoutStartSec={before}\n")
             write["ansible.builtin.copy"]["dest"] = str(temp / case / filename)
             assert reload.pop("ansible.builtin.systemd_service") == {"daemon_reload": True}
@@ -267,31 +320,38 @@ ExecStart={ path=/usr/lib/apt/apt.systemd.daily ; argv[]=/usr/lib/apt/apt.system
                          "ansible_python_interpreter": sys.executable},
                 "tasks": [probe, config],
             })
+            if case.startswith("managed_override"):
+                plays[-1]["vars"]["apt_daily_timeout"] = "30min"
         playbook = temp / "check.yml"
         playbook.write_text(yaml.safe_dump(plays, sort_keys=False))
         result = subprocess.run([sys.executable, "-m", "ansible.cli.playbook", "-i", "localhost,",
                                  str(playbook)], cwd=ROOT, text=True, capture_output=True, timeout=90)
         assert result.returncode == 0, result.stdout + result.stderr
-        for case in ("stock", "managed_6h", "managed_2h", "managed_and_custom"):
+        for case in ("stock", "managed_6h", "managed_2h", "managed_and_custom",
+                     "managed_override", "managed_override_current"):
             expected = "6h" if case == "managed_and_custom" else "2h"
+            if case.startswith("managed_override"):
+                expected = "30min"
             assert (temp / case / filename).read_text() == f"[Service]\nTimeoutStartSec={expected}\n", case
         for case in cases:
-            assert (temp / case / "reloaded").exists() == (case in {"stock", "managed_6h"}), case
+            assert (temp / case / "reloaded").exists() == (case in {"stock", "managed_6h", "managed_override"}), case
             if case != "stock" and not case.startswith("managed"):
                 assert not (temp / case).exists(), case
     print("passed: daily APT download timeout", flush=True)
 
 
 def main() -> None:
-    production = yaml.safe_load((ROOT / "playbooks/update_ubuntu.yml").read_text())[0]
+    passes = yaml.safe_load((ROOT / "playbooks/update_ubuntu.yml").read_text())
     defaults = yaml.safe_load((ROOT / "group_vars/all.yml").read_text())
-    check_daily_download_timeout(production)
+    check_daily_download_timeout(passes[0])
     for scenario in (
-        "package_manager_busy", "lock_once", "lock_exhausted", "clean_error", "disk_error", "hold_error",
+        "recovered", "daily_timeout",
+        "lock_clears", "package_manager_busy", "lock_probe_error", "prune_timeout",
+        "lock_once", "lock_exhausted", "clean_error", "disk_error", "hold_error",
         "upgrade_error", "health_error", "static_error", "rollback_error", "check_error",
         "snapshot_error", "unreachable", "unhold_error", "unsafe_forks",
     ):
-        run_case(production, defaults, scenario)
+        run_case(passes, defaults, scenario)
     print("update safety checks passed")
 
 

@@ -112,12 +112,53 @@ def check_preflight_failure_reported_without_a_recap(module) -> None:
     assert module.build_preflight_failures(log), "preflight failure was not reported"
 
 
+def check_preparation_failure_details(module) -> None:
+    log = """TASK [Wait for active apt and dpkg locks before starting updates] ***
+fatal: [locked-host]: FAILED! => {"msg":"non-zero return code","stdout_lines":["Package locks still held after 600s: /var/lib/apt/lists/lock held by PID 27 (apt-get)"],"stderr_lines":["Shared connection closed."]}
+TASK [Prune old automation-created Proxmox snapshots] ***
+fatal: [snapshot-host -> localhost]: FAILED! => {"msg":"non-zero return code","stdout":"","stderr":"Snapshot prune error: Timed out waiting for task UPID:test"}
+"""
+    details = module.build_failure_details(log)
+    assert details == [
+        "locked-host - TASK [Wait for active apt and dpkg locks before starting updates]",
+        "  Package locks still held after 600s: /var/lib/apt/lists/lock held by PID 27 (apt-get)",
+        "",
+        "snapshot-host - TASK [Prune old automation-created Proxmox snapshots]",
+        "  Snapshot prune error: Timed out waiting for task UPID:test",
+    ], details
+
+
+def check_apt_recovery_summary(module) -> None:
+    log = """TASK [Report automatic APT download recovery] ***
+ok: [recovered]
+skipping: [other]
+TASK [Report systemd daily APT download timeout] ***
+ok: [timed-out]
+TASK [Wait for active apt and dpkg locks before starting updates] ***
+fatal: [busy]: FAILED! => {"rc":75,"stdout_lines":["APT recovery: stop requested for apt-daily.service","Package locks still held after 600s: lock held by PID 27"]}
+TASK [Safely upgrade packages] ***
+changed: [recovered]
+ok: [timed-out]
+ok: [other]
+PLAY RECAP ***
+busy : ok=7 changed=1 unreachable=0 failed=1 skipped=2 rescued=0 ignored=0
+"""
+    summary = module.build_summary(log, "update", [])
+    assert "Automatic APT recovery could not confirm" in summary[0], summary
+    assert "APT locks cleared after" in summary[1], summary
+    assert "Systemd timed out" in summary[2], summary
+    assert summary[3] == "other was already up to date.", summary
+    assert "PID 27" in "\n".join(module.build_failure_details(log))
+
+
 def main() -> int:
     module = load_email_module()
     check_skipped_hosts(module)
     check_summary_reports_skipped_and_updated_hosts(module)
     check_preflight_failure_details(module)
     check_preflight_failure_reported_without_a_recap(module)
+    check_preparation_failure_details(module)
+    check_apt_recovery_summary(module)
     check_host_key_change_explained(module)
     check_host_key_warnings(module)
     print("email summary checks passed")

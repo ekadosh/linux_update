@@ -275,24 +275,47 @@ make update
 
 Apt tasks run noninteractively and have a one-hour timeout by default. Change
 `apt_task_timeout` in `group_vars/all.yml` if a slow host needs more or less
-time. On systemd hosts, the playbook gives the stock `apt-daily.service`
-download job two hours to finish if its startup timeout is unlimited and it has
-no local overrides. Ansible writes `TimeoutStartSec=2h` on each eligible host
-and updates its own earlier six-hour setting. Each host's systemd enforces the
-limit even between playbook runs. This service runs as a oneshot, so the limit covers
-the download itself. If it times out, systemd stops the job and its workers
-and the APT timer can start a fresh job on its next schedule. The limit also
-applies to slow downloads that are still making progress. Package installation
-runs in a separate unit, `apt-daily-upgrade.service`.
+time.
+
+### Daily APT downloads and lock recovery
+
+Two protections apply on the next live run after deployment.
+
+- **Between runs**, systemd limits the daily download service to two hours
+  by default. Keep per-host values for `apt_daily_timeout` in the runner's
+  cron arguments. A live run without the override reapplies the default.
+  The playbook adds the timeout only to stock units with unlimited startup
+  time and no local overrides, or updates its own existing override. The daily
+  timer stays enabled. The separate `apt-daily-upgrade.service` is unchanged.
+- **During a run**, the updater can request a normal systemd stop for an
+  `apt-daily.service` download running for at least 30 minutes on any eligible
+  host. This threshold applies even when that host's systemd limit is longer.
+  A slow download that is still progressing can also reach the threshold.
+
+The updater requires a single matching APT lock, a stock or updater-managed
+service, and an `apt-get` process in that service's control group running a
+recognized index refresh or download-only command. It checks the service
+invocation and lock owner again before requesting a stop. Manual jobs,
+unknown owners, installations, and dpkg locks are left alone. The updater
+never deletes lock files and proceeds only after a fresh check finds no locks.
+Check mode skips recovery and timeout changes.
 
 Before taking a snapshot or cleaning the cache, each live update checks
 the kernel for active locks on APT's package lists and archives and on dpkg's
 frontend and database. The updater waits up to `apt_lock_timeout` (600 seconds
 by default) and proceeds automatically when the locks clear. If the wait
-expires, the run log identifies the held lock and its owner, and the playbook
-moves on to the next host. The lock holder and its files are left intact. The
-playbook runs `apt-get update` as a separate task so repository failures show
-the underlying apt stdout/stderr in the run log.
+expires, the playbook logs the lock and its owner, leaves the host untouched
+by the snapshot and package tasks, and moves on. After the first pass, it
+revisits only those hosts, one at a time, with a fresh lock wait of the same
+length. A second timeout fails that host. Other errors do not trigger
+this extra pass.
+
+The email summary identifies retried hosts and automatic recovery attempts.
+It also reports when systemd still shows the last daily download as timed out
+and the locks have cleared. This status can repeat until the service runs
+again. A successful retry counts as a success. If a lock persists, failure
+details include its path and owner. The playbook runs `apt-get update` as a
+separate task so repository errors appear in the run log.
 
 Before upgrades, the playbook runs `apt-get clean`, checks free space under
 `/var/cache/apt/archives`, and fails early if less than
@@ -377,6 +400,12 @@ ansible-pre-update-YYYYMMDD-HHMMSS
 Snapshots do not include RAM (`vmstate: false`). The playbook keeps the newest
 three snapshots created by this automation and prunes only snapshots whose names
 start with `ansible-pre-update-`.
+
+Set `PROXMOX_PRUNE_TIMEOUT=1800` in the runner's `.env` to wait up to 30 minutes
+per snapshot deletion. The script defaults to 120 seconds if unset. On timeout,
+the updater stops before upgrading that host and reports the Proxmox task ID
+in the email. Check that task in Proxmox before retrying because the deletion
+may still be running.
 
 ## Rollback Behavior
 
