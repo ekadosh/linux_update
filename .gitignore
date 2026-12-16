@@ -1,6 +1,6 @@
 .ansible/
 .env
-.venv/
+.venv
 __pycache__/
 *.py[cod]
 logs/

@@ -23,7 +23,7 @@ set -a
 set +a
 
 cd "$ROOT_DIR"
-. "$ROOT_DIR/.venv/bin/activate"
+export PATH="$ROOT_DIR/.venv/bin:$PATH"
 export ANSIBLE_REMOTE_USER="${ANSIBLE_SSH_USER:-ansible}"
 
-exec python "$ROOT_DIR/scripts/refresh_known_hosts.py" "$@"
+exec "$ROOT_DIR/.venv/bin/python" "$ROOT_DIR/scripts/refresh_known_hosts.py" "$@"

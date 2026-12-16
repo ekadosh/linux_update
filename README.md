@@ -15,6 +15,11 @@ worker, which is the default in `ansible.cfg`.
 
 ## Setup
 
+The controller needs Bash, system Python 3, and an installed Python 3.12,
+3.13, or 3.14 interpreter with `venv` support. On Ubuntu, install the matching
+`python3-venv` package. Bootstrap chooses the newest supported interpreter
+available on `PATH`. It leaves system Python and its packages untouched.
+
 1. Create the control-node environment:
 
    ```bash
@@ -47,6 +52,38 @@ worker, which is the default in `ansible.cfg`.
    - QEMU guest agent installed and running for Proxmox VMs.
    - SSH reachable from this control node.
    - The configured SSH user allowed to run passwordless sudo.
+
+## Controller environment recovery
+
+Every `make update`, `make dry-run`, and scheduled run checks the controller
+before refreshing SSH keys. The check compares the Python version with the
+one that created the virtual environment, verifies pinned packages, imports
+Ansible and Proxmox dependencies, and checks the command-line tools and the
+snapshot module. It also validates the playbook and live inventory. An
+inventory outage or playbook error stops the run without rebuilding a healthy
+environment.
+
+If the environment is missing or broken, the runner builds one replacement
+under `.ansible/environments/` using the exact Python packages in
+`requirements.txt` and the Proxmox collection in `requirements.yml`. It
+reuses the matching project collection if available. Otherwise it installs
+the collection into the replacement. Repairs need access to Python wheels
+and, when the collection is missing, Ansible Galaxy. Keep both files under
+review when upgrading dependencies, including transitive dependencies.
+
+The runner switches `.venv` to the replacement only after validation passes.
+The previous environment is retained at the path shown in the run log and
+email. Keep the directory targeted by `.venv` when cleaning up old backups.
+A failed repair stops before SSH or package changes. The normal email alert
+uses system Python so a broken virtual environment can still be reported.
+The controller still needs a working system Python, configured email settings
+and a reachable relay.
+
+After an OS upgrade, `make bootstrap` checks and repairs the controller
+without contacting inventory hosts or requiring `.env`. The next update
+checks live inventory before proceeding. `make environment-check` runs the
+offline repair and email tests. Direct `ansible-playbook` calls bypass the
+runner's checks.
 
 ## Add Non-Proxmox Debian Hosts
 

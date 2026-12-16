@@ -8,11 +8,6 @@ PLAYBOOK="$ROOT_DIR/playbooks/update_ubuntu.yml"
 STATIC_INVENTORY="$ROOT_DIR/inventory/static_hosts.yml"
 PROXMOX_INVENTORY="$ROOT_DIR/inventory/proxmox_guest_agent.py"
 
-if [[ ! -d "$ROOT_DIR/.venv" ]]; then
-  echo "Missing .venv. Run: make bootstrap" >&2
-  exit 1
-fi
-
 if [[ ! -f "$ENV_FILE" ]]; then
   echo "Missing $ENV_FILE. Copy .env.example to .env and fill in values." >&2
   exit 1
@@ -38,10 +33,12 @@ fi
 mkdir -p "$LOG_DIR"
 timestamp="$(date +%Y%m%d-%H%M%S)"
 log_file="$LOG_DIR/update-$timestamp.log"
-started_at="$(date -Is)"
+started_at="$(date '+%Y-%m-%dT%H:%M:%S%z')"
 
 cd "$ROOT_DIR"
-. "$ROOT_DIR/.venv/bin/activate"
+# Keep the repair and email paths independent of the environment being replaced.
+unset PYTHONHOME PYTHONPATH
+SYSTEM_PYTHON="$(python3 -I -c 'import sys; print(sys._base_executable)' 2>/dev/null || echo /usr/bin/python3)"
 
 run_mode() {
   while [[ "$#" -gt 0 ]]; do
@@ -332,6 +329,18 @@ mode="$(run_mode "$@")"
 echo "Run mode: $mode"
 set +e
 {
+  echo "Checking the Ansible controller environment"
+  "$SYSTEM_PYTHON" -I "$ROOT_DIR/scripts/ensure_environment.py"
+  environment_status=$?
+  if [[ "$environment_status" -ne 0 ]]; then
+    echo "Runner preflight stopped: No hosts were updated. Check the controller environment and inventory."
+    exit "$environment_status"
+  fi
+  export VIRTUAL_ENV="$ROOT_DIR/.venv"
+  export PATH="$VIRTUAL_ENV/bin:$PATH"
+  export ANSIBLE_COLLECTIONS_PATH="$VIRTUAL_ENV/collections:$ROOT_DIR/.ansible/collections"
+  export ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED=true
+
   validate_ssh_key
   key_status=$?
 
@@ -363,12 +372,12 @@ set +e
 ansible_status=${PIPESTATUS[0]}
 set -e
 
-finished_at="$(date -Is)"
+finished_at="$(date '+%Y-%m-%dT%H:%M:%S%z')"
 
 if [[ "$ansible_status" -eq 130 || "$ansible_status" -eq 141 ]]; then
   echo "Run interrupted by user; skipping email alert."
 elif [[ "${ALERT_EMAIL_ENABLED:-true}" == "true" ]]; then
-  if ! "$ROOT_DIR/scripts/send_run_email.py" \
+  if ! "$SYSTEM_PYTHON" -I "$ROOT_DIR/scripts/send_run_email.py" \
     --status "$ansible_status" \
     --log-file "$log_file" \
     --started-at "$started_at" \

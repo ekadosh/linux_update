@@ -145,9 +145,14 @@ def build_summary(log_text: str, mode: str, skipped_hosts: List[str]) -> List[st
             hosts.append(host)
 
     summary = [
+        line for line in log_text.splitlines()
+        if line.startswith(("Runner repair needed:", "Runner repair succeeded:", "Runner repair failed:",
+                            "Runner preflight failed:", "Runner preflight stopped:"))
+    ]
+    summary.extend(
         f"{host} was skipped: SSH preflight could not connect, so no update was attempted."
         for host in skipped_hosts
-    ]
+    )
 
     if not hosts:
         if summary:
